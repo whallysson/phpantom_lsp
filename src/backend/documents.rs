@@ -290,14 +290,16 @@ impl Backend {
                 return false;
             }
             let tempest = self.affects_tempest_inference(uri);
-            let content = self
-                .workspace_index_path(uri)
+            let content = crate::util::uri_to_path(uri)
+                .filter(|path| path.is_file())
                 .and_then(|path| crate::util::read_php_source(&path));
-            match content {
-                Some(content) => {
-                    self.update_ast(uri, &content);
-                }
-                None => self.forget_closed_file(uri),
+            if let Some(content) = &content {
+                self.update_ast(uri, content);
+            }
+            // Forgetting a file keeps the classes last parsed from it, so
+            // one the index does not cover is read again as well.
+            if content.is_none() || self.workspace_index_path(uri).is_none() {
+                self.forget_closed_file(uri);
             }
             tempest || self.affects_tempest_inference(uri)
         });
