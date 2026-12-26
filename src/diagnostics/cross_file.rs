@@ -252,13 +252,7 @@ impl Backend {
     /// Collect the classes, functions, and constants `uri` currently
     /// contributes to the workspace indexes.
     fn declarations_for_uri(&self, uri: &str) -> FileDeclarations {
-        let classes = self
-            .symbols
-            .uri_classes_index
-            .read()
-            .get(uri)
-            .cloned()
-            .unwrap_or_default();
+        let classes = self.symbols.classes_declared_by(uri);
         let (functions, constants) = self
             .symbols
             .uri_globals_index
