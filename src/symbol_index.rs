@@ -152,6 +152,9 @@ pub(crate) struct SymbolIndex {
     /// `fqn_class_index` and `class_not_found_cache`.  See
     /// [`note_class_lookup_change`](Self::note_class_lookup_change).
     class_lookup_generation: Arc<AtomicU64>,
+    /// Bumped, under `class_not_found_cache`'s write lock, each time the
+    /// cache is cleared.
+    class_miss_generation: Arc<AtomicU64>,
     /// Bumped, under `function_not_found_cache`'s write lock, each time
     /// the cache is retired after `autoload_function_index` grew.  A
     /// lookup records a miss only if it is unchanged since the lookup
@@ -165,6 +168,7 @@ impl SymbolIndex {
         Self {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             class_lookup_generation: Arc::new(AtomicU64::new(0)),
+            class_miss_generation: Arc::new(AtomicU64::new(0)),
             function_index_generation: Arc::new(AtomicU64::new(0)),
             uri_classes_index: Arc::new(RwLock::new(HashMap::new())),
             held_classes: Arc::default(),
@@ -234,6 +238,40 @@ impl SymbolIndex {
             classes.extend(held.iter().cloned());
         }
         classes
+    }
+
+    /// The generation a lookup passes to
+    /// [`note_class_miss`](Self::note_class_miss), read before it searches.
+    pub(crate) fn class_miss_generation(&self) -> u64 {
+        self.class_miss_generation.load(Ordering::Acquire)
+    }
+
+    /// Forget which class names failed to resolve, including the misses of
+    /// lookups that are still searching.
+    pub(crate) fn retire_class_misses(&self) {
+        let mut nf_cache = self.class_not_found_cache.write();
+        self.class_miss_generation.fetch_add(1, Ordering::Release);
+        nf_cache.clear();
+    }
+
+    /// Record that a lookup which began at `generation` did not find
+    /// `class_name`, unless what it searched has changed since.
+    ///
+    /// Returns the class when a parse has declared it meanwhile.  A parse
+    /// indexes its classes before it removes their misses, so under the
+    /// write lock either the class is visible here or the removal is yet to
+    /// come.
+    pub(crate) fn note_class_miss(
+        &self,
+        class_name: &str,
+        generation: u64,
+    ) -> Option<Arc<ClassInfo>> {
+        let mut nf_cache = self.class_not_found_cache.write();
+        let declared = self.fqn_class_index.read().get(class_name).cloned();
+        if declared.is_none() && self.class_miss_generation() == generation {
+            nf_cache.insert(class_name);
+        }
+        declared
     }
 
     pub(crate) fn function_index_generation(&self) -> u64 {

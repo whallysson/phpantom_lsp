@@ -73,7 +73,21 @@ No outstanding items.
 
 ## Workspace indexing
 
-No outstanding items.
+### B1176. A class resolved while its file changes can keep its old members
+
+**Impact: Low · Complexity: Medium**
+
+Resolving a class merges the members of its parents and traits, and stores
+the result in `resolved_class_cache` when it is done. If one of those
+classes changes in between, by an edit or on disk, the eviction
+(`evict_fqn()` or `clear()`) runs before the insert. The entry built from
+the old members is then stored and served until something evicts it again.
+
+Found by reading the code, not seen happening. The inserts are in
+`src/virtual_members/resolve.rs`, and `insert_linked_class()` has the same
+gap. Refusing an insert when the cache was invalidated since the resolution
+started covers a changed parent or trait, but not the class itself: the
+caller loaded it before the resolution started.
 
 ## Miscellaneous
 

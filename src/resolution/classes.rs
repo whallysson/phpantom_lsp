@@ -251,6 +251,10 @@ impl Backend {
             None
         };
 
+        // Read before anything is searched, so that a miss is not recorded
+        // when the misses are cleared meanwhile.
+        let miss_generation = self.symbols.class_miss_generation();
+
         // ── Negative cache: skip the full multi-phase search ──
         if self
             .symbols
@@ -267,7 +271,8 @@ impl Backend {
         }
 
         // ── Then the override stubs PHPantom ships, over the code ──
-        let found = self.find_declared_class(class_name, last_segment, expected_ns)?;
+        let found =
+            self.find_declared_class(class_name, last_segment, expected_ns, miss_generation)?;
         Some(self.with_bundled_override(found))
     }
 
@@ -279,6 +284,7 @@ impl Backend {
         class_name: &str,
         last_segment: &str,
         expected_ns: Option<&str>,
+        miss_generation: u64,
     ) -> Option<Arc<ClassInfo>> {
         // ── Another Composer project's dependency ───────────────────
         // The index holds one declaration per name for the whole
@@ -406,11 +412,7 @@ impl Backend {
 
         // Cache the negative result so subsequent lookups for the same
         // unknown class skip the expensive multi-phase search.
-        self.symbols
-            .class_not_found_cache
-            .write()
-            .insert(class_name);
-        None
+        self.symbols.note_class_miss(class_name, miss_generation)
     }
 
     /// The class `alias` names through a `class_alias()` call, parsing the
@@ -556,7 +558,7 @@ impl Backend {
     /// [`class_loader_memo`](crate::class_loader_memo), which would
     /// otherwise keep answering from the negatives just cleared.
     pub(crate) fn clear_not_found_caches(&self) {
-        self.symbols.class_not_found_cache.write().clear();
+        self.symbols.retire_class_misses();
         self.symbols.function_not_found_cache.write().clear();
         self.symbols.note_class_lookup_change();
     }

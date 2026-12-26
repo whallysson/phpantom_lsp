@@ -290,11 +290,15 @@ impl Backend {
                 return false;
             }
             let tempest = self.affects_tempest_inference(uri);
+            // A lookup may still be about to publish the buffer just closed.
+            self.disk_reads.note_changed([uri]);
+            let read = self.disk_reads.begin();
             let content = crate::util::uri_to_path(uri)
                 .filter(|path| path.is_file())
                 .and_then(|path| crate::util::read_php_source(&path));
             if let Some(content) = &content {
                 self.update_ast(uri, content);
+                self.reread_outdated(&read, [uri]);
             }
             // Forgetting a file keeps the classes last parsed from it, so
             // one the index does not cover is read again as well.

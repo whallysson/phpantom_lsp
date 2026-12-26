@@ -1,6 +1,7 @@
 //! Parsing a file, stub, or phar entry the first time a lookup needs one
 //! of its classes, and caching what it declares.
 
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -8,6 +9,7 @@ use crate::Backend;
 use crate::types::{ClassInfo, PhpVersion};
 use crate::util::short_name;
 
+use super::disk_reads::DiskRead;
 use super::inflight::InflightGuard;
 
 /// What a lookup parses to learn what the file at a path declares.
@@ -48,30 +50,68 @@ impl Backend {
     /// Returns the URI what it declares is published under, or `None` when
     /// the file cannot be read.
     pub(crate) fn update_ast_from_path(&self, path: &Path) -> Option<String> {
+        let read = self.disk_reads.begin();
         let (uri, content) = match self.lookup_source(path) {
             LookupSource::Published(uri) => return Some(uri),
             LookupSource::Buffer(uri, buffer) => (uri, buffer),
             LookupSource::Disk(uri) => (uri, Arc::new(crate::util::read_php_source(path)?)),
         };
-        self.update_ast_to_buffer(&uri, content);
+        self.update_ast_to_current(path, &uri, read, content);
         Some(uri)
     }
 
-    /// [`update_ast`](Self::update_ast) with what a lookup read, and again
-    /// with the buffer when the file was opened or edited meanwhile.
-    ///
-    /// The parse of that edit may have been published first and replaced by
-    /// this one.  The file's parse lock would order the two, but a lookup
-    /// can run while another file's is held.
-    fn update_ast_to_buffer(&self, uri: &str, mut content: Arc<String>) {
+    /// [`update_ast`](Self::update_ast) with the `content` a lookup got from
+    /// `read`, and again for as long as that is not what the file says (see
+    /// [`superseding_text`](Self::superseding_text)).
+    fn update_ast_to_current<'a>(
+        &'a self,
+        path: &Path,
+        uri: &str,
+        mut read: DiskRead<'a>,
+        mut content: Arc<String>,
+    ) {
         loop {
             self.update_ast(uri, &content);
-            let buffer = self.open_files.read().get(uri).cloned();
-            match buffer {
-                Some(buffer) if buffer != content => content = buffer,
-                _ => return,
+            let Some(newer) = self.superseding_text(path, uri, &read, &content) else {
+                return;
+            };
+            (read, content) = newer;
+            // Whoever handled a change on disk may have dropped the record
+            // of what the parse above declared, so it is withdrawn by file.
+            // An open file's declarations are left for the next parse to
+            // replace, which may have to hold some of them.
+            if !self.open_files.read().contains_key(uri) {
+                self.withdraw_declarations(&HashSet::from([uri.to_owned()]), &HashSet::new());
             }
         }
+    }
+
+    /// What the file at `path` says now, when that is not `parsed`, the text
+    /// from `read` a lookup has just published.
+    ///
+    /// The file may have been opened, edited, or changed on disk since the
+    /// lookup read it, and the parse that made may have been published first
+    /// and replaced by the lookup's.  The file's parse lock would order the
+    /// two, but a lookup can run while another file's is held.  Asking after
+    /// publishing leaves no gap: a change made later than this is also
+    /// published later.
+    ///
+    /// A file deleted meanwhile says nothing.
+    fn superseding_text<'a>(
+        &'a self,
+        path: &Path,
+        uri: &str,
+        read: &DiskRead<'a>,
+        parsed: &str,
+    ) -> Option<(DiskRead<'a>, Arc<String>)> {
+        let buffer = self.open_files.read().get(uri).cloned();
+        if buffer.is_none() && !read.outdated(uri) {
+            return None;
+        }
+        let read = self.disk_reads.begin();
+        let text = buffer
+            .unwrap_or_else(|| Arc::new(crate::util::read_php_source(path).unwrap_or_default()));
+        (text.as_str() != parsed).then_some((read, text))
     }
 
     /// Try to load a class from the embedded stub index only.
@@ -195,6 +235,7 @@ impl Backend {
     /// [`find_or_load_class`] (Phases 1 and 2) and by the
     /// go-to-implementation scanner.
     pub(crate) fn parse_and_cache_file(&self, file_path: &Path) -> Option<Vec<Arc<ClassInfo>>> {
+        let read = self.disk_reads.begin();
         let (uri, buffer) = match self.lookup_source(file_path) {
             LookupSource::Published(uri) => {
                 return Some(self.symbols.classes_declared_by(&uri));
@@ -219,7 +260,30 @@ impl Backend {
             Some(buffer) => buffer,
             None => Arc::new(crate::util::read_php_source(file_path)?),
         };
-        self.parse_and_cache_content_versioned(&content, &uri, php_version)
+        self.parse_and_cache_current(file_path, &uri, read, content, php_version)
+    }
+
+    /// Parse and cache the `content` a class lookup got from `read`, and
+    /// again for as long as that is not what the file says (see
+    /// [`superseding_text`](Self::superseding_text)).
+    fn parse_and_cache_current<'a>(
+        &'a self,
+        path: &Path,
+        uri: &str,
+        mut read: DiskRead<'a>,
+        mut content: Arc<String>,
+        php_version: Option<PhpVersion>,
+    ) -> Option<Vec<Arc<ClassInfo>>> {
+        let mut replaced = Vec::new();
+        loop {
+            let classes =
+                self.parse_and_cache_content_replacing(&content, uri, php_version, &replaced)?;
+            let Some(newer) = self.superseding_text(path, uri, &read, &content) else {
+                return Some(classes);
+            };
+            (read, content) = newer;
+            replaced.extend(classes);
+        }
     }
 
     /// Parse an embedded stub under its `phpantom-stub://` URI, sharing
@@ -317,6 +381,20 @@ impl Backend {
         content: &str,
         uri: &str,
         php_version: Option<PhpVersion>,
+    ) -> Option<Vec<Arc<ClassInfo>>> {
+        self.parse_and_cache_content_replacing(content, uri, php_version, &[])
+    }
+
+    /// [`parse_and_cache_content_versioned`](Self::parse_and_cache_content_versioned)
+    /// for a lookup that has already published `replaced` from an outdated
+    /// text of the file.  Another parse of the file may have overwritten the
+    /// record of those classes without withdrawing them.
+    fn parse_and_cache_content_replacing(
+        &self,
+        content: &str,
+        uri: &str,
+        php_version: Option<PhpVersion>,
+        replaced: &[Arc<ClassInfo>],
     ) -> Option<Vec<Arc<ClassInfo>>> {
         // The three helpers below each parse `content`; share one AST.
         let _parse_guard = crate::parser::with_parse_cache(content);
@@ -419,7 +497,7 @@ impl Backend {
 
         // Used below to decide whether resolved-class cache eviction
         // is needed (only on re-parse, not first load).
-        let was_already_parsed = self.parsed_uris.read().contains(uri);
+        let was_already_parsed = !replaced.is_empty() || self.parsed_uris.read().contains(uri);
 
         // When re-parsing a previously loaded URI, capture the prior FQN
         // set (still available in uri_classes_index before the overwrite
@@ -430,7 +508,7 @@ impl Backend {
         // change, phar refresh, re-open after did_close) leaves ghost
         // entries that keep resolving from stale state and pollute
         // find_implementors / type hierarchy.
-        let old_fqns: Vec<String> = if was_already_parsed {
+        let mut old_fqns: Vec<String> = if was_already_parsed {
             self.symbols
                 .uri_classes_index
                 .read()
@@ -445,6 +523,20 @@ impl Backend {
         } else {
             Vec::new()
         };
+        if !replaced.is_empty() {
+            // The parse of a half-typed buffer may hold one of them.
+            let held = self.symbols.held_classes.read();
+            let held = held.get(uri).map(Vec::as_slice).unwrap_or_default();
+            for class in replaced {
+                let fqn = class.fqn();
+                if !class.name.starts_with("__anonymous@")
+                    && !old_fqns.iter().any(|old| *old == fqn.as_str())
+                    && !held.iter().any(|held| held.fqn() == fqn)
+                {
+                    old_fqns.push(fqn.to_string());
+                }
+            }
+        }
 
         self.parsed_uris.write().insert(uri.to_owned());
 

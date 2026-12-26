@@ -148,6 +148,7 @@ impl Backend {
         let Some(&(first, _)) = chunks.first() else {
             return;
         };
+        let read = self.disk_reads.begin();
         let mut parsed = parse(first);
         for (position, &(chunk, sleeps)) in chunks.iter().enumerate() {
             let next = chunks.get(position + 1).map(|&(next, _)| next);
@@ -164,6 +165,7 @@ impl Backend {
                         .ok()
                 });
                 self.publish_parsed(std::mem::take(&mut parsed), is_last, &counter, progress);
+                self.reread_outdated(&read, chunk.iter().map(|&idx| uri_of(&items[idx])));
                 if sleeps {
                     self.put_to_sleep(chunk.iter().map(|&idx| uri_of(&items[idx])));
                 }

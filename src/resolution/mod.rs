@@ -78,6 +78,7 @@
 mod class_overrides;
 mod classes;
 mod constants;
+mod disk_reads;
 mod external_stubs;
 mod functions;
 mod global_variables;
@@ -90,6 +91,7 @@ pub(crate) mod project_scope;
 pub(crate) use class_overrides::ClassOverrides;
 pub(crate) use classes::{ClassLoadHooks, needs_linking};
 pub(crate) use constants::{DefineSearch, environment_constant_type};
+pub(crate) use disk_reads::{DiskRead, DiskReads};
 pub(crate) use include_paths::include_sites;
 pub(crate) use inflight::ParseInflight;
 pub(crate) use loaders::FileLoaders;

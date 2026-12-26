@@ -10,6 +10,7 @@ use tower_lsp_server::gen_lsp_types::FileChangeType;
 
 use crate::Backend;
 use crate::classmap_scanner::{ScanResult, WorkspaceScanResult};
+use crate::resolution::DiskRead;
 use crate::types::ClassInfo;
 
 impl Backend {
@@ -68,6 +69,10 @@ impl Backend {
             path_set.insert(path.clone());
         }
 
+        // Before the purge, so that a parse publishing the old text after it
+        // finds out.
+        self.disk_reads
+            .note_changed(uri_set.iter().map(String::as_str));
         let mut classes_changed = self.withdraw_declarations(&uri_set, &path_set);
         self.symbols.forget_gathered_headers(&path_set);
         let mut functions_retired = false;
@@ -206,6 +211,31 @@ impl Backend {
         classes_changed
     }
 
+    /// Read again those of `uris`, just published from `read`, that changed
+    /// on disk after it began, unless the editor has them open.
+    pub(crate) fn reread_outdated<'u>(
+        &self,
+        read: &DiskRead<'_>,
+        uris: impl IntoIterator<Item = &'u str>,
+    ) {
+        let outdated: Vec<(String, PathBuf)> = uris
+            .into_iter()
+            .filter(|uri| read.outdated(uri) && !self.open_files.read().contains_key(*uri))
+            .filter_map(|uri| Some((uri.to_owned(), crate::util::uri_to_path(uri)?)))
+            .collect();
+        if outdated.is_empty() {
+            return;
+        }
+        let uri_set = outdated.iter().map(|(uri, _)| uri.clone()).collect();
+        self.withdraw_declarations(&uri_set, &HashSet::new());
+        let (present, gone): (Vec<_>, Vec<_>) =
+            outdated.into_iter().partition(|(_, path)| path.is_file());
+        for (uri, _) in &gone {
+            self.forget_closed_file(uri);
+        }
+        self.parse_paths_parallel_with_progress(&present, None);
+    }
+
     /// Withdraw every declaration the files in `uri_set` contributed: their
     /// classes (handing a name another file also declares to that file),
     /// functions and constants, and the autoload and global-tag entries of
@@ -214,7 +244,7 @@ impl Backend {
     ///
     /// Each index is scanned once for the whole set.  The per-URI state
     /// (symbol maps, parse records) is the caller's to drop.
-    fn withdraw_declarations(
+    pub(crate) fn withdraw_declarations(
         &self,
         uri_set: &HashSet<String>,
         path_set: &HashSet<PathBuf>,

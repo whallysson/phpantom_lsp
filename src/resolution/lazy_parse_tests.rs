@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 use tower_lsp_server::gen_lsp_types::{
     DidChangeTextDocumentParams, DidCloseTextDocumentParams, DidOpenTextDocumentParams,
-    TextDocumentContentChangeEvent, TextDocumentContentChangeWholeDocument, TextDocumentIdentifier,
-    TextDocumentItem, Uri, VersionedTextDocumentIdentifier,
+    FileChangeType, TextDocumentContentChangeEvent, TextDocumentContentChangeWholeDocument,
+    TextDocumentIdentifier, TextDocumentItem, Uri, VersionedTextDocumentIdentifier,
 };
 
 use crate::Backend;
@@ -266,7 +266,12 @@ async fn a_function_lookup_overtaken_by_an_edit_ends_with_the_buffer() {
     let text = HELPERS.replace("total", "sum");
     let helpers = open(&backend, &root.join("src/helpers.php"), &text).await;
 
-    backend.update_ast_to_buffer(helpers.as_str(), Arc::new(HELPERS.to_string()));
+    backend.update_ast_to_current(
+        &root.join("src/helpers.php"),
+        helpers.as_str(),
+        backend.disk_reads.begin(),
+        Arc::new(HELPERS.to_string()),
+    );
 
     let functions = backend.symbols.global_functions.read();
     assert!(functions.get("sum").is_some());
@@ -294,4 +299,134 @@ async fn a_package_class_renamed_in_the_editor_is_back_once_the_file_is_closed()
 
     close(&backend, &thing).await;
     assert_eq!(known(&backend, &["Thing", "Other"]), ["Thing"]);
+}
+
+/// Write `text` to `path` behind the editor's back and have the change
+/// handled as the editor's report of it is.
+fn change_on_disk(backend: &Backend, path: &Path, text: &str) {
+    write_file(path, text);
+    let uri = crate::util::path_to_uri(path);
+    backend.reindex_files_batch(&[(uri, path.to_path_buf(), FileChangeType::Changed)]);
+    backend.clear_not_found_caches();
+}
+
+/// The same for a class, whose lookup does not parse the whole file.
+#[tokio::test]
+async fn a_class_lookup_overtaken_by_an_edit_ends_with_the_buffer() {
+    let (_dir, root) = project();
+    let backend = discover(&root, "full").await;
+    let path = root.join("src/Order.php");
+    let uri = crate::util::path_to_uri(&path);
+    let read = backend.disk_reads.begin();
+    // The parse of the disk went out just before the buffer's, whose record
+    // of the file's classes replaced its own.
+    let outdated = backend.parse_and_cache_content(ORDER, &uri).unwrap();
+    backend.symbols.uri_classes_index.write().remove(&uri);
+    let buffer = Arc::new(renamed("Invoice"));
+    backend
+        .open_files
+        .write()
+        .insert(uri.clone(), Arc::clone(&buffer));
+    backend.update_ast(&uri, &buffer);
+    assert!(
+        backend
+            .symbols
+            .fqn_class_index
+            .read()
+            .contains_key("App\\Order")
+    );
+
+    let newer = backend.superseding_text(&path, &uri, &read, ORDER);
+    let (_, text) = newer.expect("the buffer supersedes the disk");
+    backend.parse_and_cache_content_replacing(&text, &uri, None, &outdated);
+
+    assert_eq!(known(&backend, &["Order", "Invoice"]), ["Invoice"]);
+}
+
+/// A lookup that read a closed file just before it changed on disk can
+/// publish what it read after the change was handled.
+#[tokio::test]
+async fn a_class_lookup_overtaken_by_a_change_on_disk_ends_with_the_disk() {
+    let (_dir, root) = project();
+    let backend = discover(&root, "full").await;
+    let path = root.join("src/Order.php");
+    let uri = crate::util::path_to_uri(&path);
+    let read = backend.disk_reads.begin();
+    change_on_disk(&backend, &path, &renamed("Invoice"));
+
+    let classes = backend
+        .parse_and_cache_current(&path, &uri, read, Arc::new(ORDER.to_string()), None)
+        .unwrap();
+
+    assert_eq!(classes[0].name.as_str(), "Invoice");
+    assert_eq!(known(&backend, &["Order", "Invoice"]), ["Invoice"]);
+}
+
+#[tokio::test]
+async fn a_class_lookup_overtaken_by_a_deletion_ends_without_the_class() {
+    let (_dir, root) = project();
+    let backend = discover(&root, "full").await;
+    let path = root.join("src/Order.php");
+    let uri = crate::util::path_to_uri(&path);
+    let read = backend.disk_reads.begin();
+    std::fs::remove_file(&path).unwrap();
+    backend.reindex_files_batch(&[(uri.clone(), path.clone(), FileChangeType::Deleted)]);
+
+    backend.parse_and_cache_current(&path, &uri, read, Arc::new(ORDER.to_string()), None);
+
+    assert!(known(&backend, &["Order"]).is_empty());
+}
+
+#[tokio::test]
+async fn a_function_lookup_overtaken_by_a_change_on_disk_ends_with_the_disk() {
+    let (_dir, root) = project();
+    let backend = discover(&root, "full").await;
+    let path = root.join("src/helpers.php");
+    let uri = crate::util::path_to_uri(&path);
+    let read = backend.disk_reads.begin();
+    change_on_disk(&backend, &path, &HELPERS.replace("total", "sum"));
+
+    backend.update_ast_to_current(&path, &uri, read, Arc::new(HELPERS.to_string()));
+
+    let functions = backend.symbols.global_functions.read();
+    assert!(functions.get("sum").is_some());
+    assert!(functions.get("total").is_none());
+}
+
+/// The workspace index reads its files long before it publishes them.
+#[tokio::test]
+async fn an_index_batch_overtaken_by_a_change_on_disk_ends_with_the_disk() {
+    let (_dir, root) = project();
+    let backend = discover(&root, "full").await;
+    let path = root.join("src/Order.php");
+    let uri = crate::util::path_to_uri(&path);
+    let read = backend.disk_reads.begin();
+    change_on_disk(&backend, &path, &renamed("Invoice"));
+    backend.update_ast(&uri, ORDER);
+
+    backend.reread_outdated(&read, [uri.as_str()]);
+
+    assert_eq!(known(&backend, &["Order", "Invoice"]), ["Invoice"]);
+}
+
+/// While a change on disk is handled the file declares nothing, and a
+/// lookup made then can finish after the misses were cleared.
+#[tokio::test]
+async fn a_miss_from_before_the_misses_were_cleared_is_not_recorded() {
+    let (_dir, root) = project();
+    let backend = discover(&root, "full").await;
+    let began = backend.symbols.class_miss_generation();
+    backend.clear_not_found_caches();
+    assert!(
+        backend
+            .symbols
+            .note_class_miss("App\\Order", began)
+            .is_none()
+    );
+    assert_eq!(known(&backend, &["Order"]), ["Order"]);
+
+    // Declared by a parse meanwhile, which removed the miss already.
+    let now = backend.symbols.class_miss_generation();
+    assert!(backend.symbols.note_class_miss("App\\Order", now).is_some());
+    assert_eq!(known(&backend, &["Order"]), ["Order"]);
 }
